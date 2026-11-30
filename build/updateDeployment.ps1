@@ -12,6 +12,9 @@ param (
     [string]$telemetryEndpoint = "https://dc.services.visualstudio.com/v2/track"
 )
 
+# ValidateSet accepts any case; the mutex name below must be the same for a manual "Dev" run and the scheduled "dev" one.
+$environment = $environment.ToLowerInvariant()
+
 $ErrorActionPreference = "Stop"
 $PSDefaultParameterValues['*:ErrorAction']='Stop'
 
@@ -179,6 +182,20 @@ function Report-DeployFailure([string]$message) {
     Send-DeployEvent "Deploy Failed" $message
 }
 
+# Restarts a Harvester that has stopped (after a reboot or a crash). Returns why it could not, or nothing.
+function Start-HarvesterIfStopped {
+    If (Test-HarvesterRunning) {
+        return
+    }
+    Write-Host "The Harvester is not running; starting it."
+    try {
+        Assert-EnvVarsSet
+        Start-Harvester
+    } catch {
+        return "The Harvester was not running and could not be restarted: $(Format-Failure $_)"
+    }
+}
+
 # The scheduled task never overlaps itself, but a manual run could overlap it.
 $deployMutex = New-Object System.Threading.Mutex($false, "Global\BloomHarvesterDeploy-$($environment)")
 try {
@@ -192,142 +209,148 @@ If (-not $ownsMutex) {
     exit 0
 }
 
-# Check whether we already have the latest version. The repo is public, so no token is needed;
-# the unauthenticated limit of 60 requests an hour allows a check every few minutes.
+# Release the mutex on every way out, including exit: a manual run in a PowerShell window would otherwise keep holding it.
 try {
-    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/BloomBooks/bloom-harvester/releases/tags/$($releaseTag)" -Headers @{ Accept = "application/vnd.github+json" } -TimeoutSec 60 -UseBasicParsing -Verbose:$false
-} catch {
-    Report-DeployFailure "Could not read GitHub release $($releaseTag): $($_.Exception.Message)"
-    exit 1
-}
-$asset = $release.assets | Where-Object { $_.name -eq "harvester.zip" -and $_.state -eq "uploaded" } | Select-Object -First 1
-If (-not $asset) {
-    # CI replaces the asset by deleting the old one and uploading the new one, so it is briefly missing. Try again next run.
-    Write-Host "Release $($releaseTag) has no harvester.zip right now; nothing to deploy."
-    exit 0
-}
-$assetId = [string]$asset.id
-$assetUpdatedAt = Format-UtcTime $asset.updated_at
-# Download exactly the asset checked above, by its id. The release's download-by-name URL could
-# already serve a newer one, which would then be deployed under this asset's stamp.
-$assetDownloadUrl = [string]$asset.url
-
-$stamp = Get-DeployedStamp
-If (-not $force -and $stamp -and [string]$stamp.assetId -eq $assetId -and (Format-UtcTime $stamp.assetUpdatedAt) -eq $assetUpdatedAt) {
-    Write-Host "Already deployed harvester.zip from $($releaseTag) (updated $($assetUpdatedAt)). Use -force to deploy anyway."
-    # Nothing new to deploy, but restart a Harvester that has stopped (after a reboot or a crash).
-    If (Test-HarvesterRunning) {
-        exit 0
-    }
-    Write-Host "The Harvester is not running; starting it."
+    # Check whether we already have the latest version. The repo is public, so no token is needed;
+    # the unauthenticated limit of 60 requests an hour allows a check every few minutes.
     try {
-        Assert-EnvVarsSet
-        Start-Harvester
-        exit 0
+        $release = Invoke-RestMethod -Uri "https://api.github.com/repos/BloomBooks/bloom-harvester/releases/tags/$($releaseTag)" -Headers @{ Accept = "application/vnd.github+json" } -TimeoutSec 60 -UseBasicParsing -Verbose:$false
     } catch {
-        Report-DeployFailure "The Harvester was not running and could not be restarted: $(Format-Failure $_)"
+        $message = "Could not read GitHub release $($releaseTag): $($_.Exception.Message)"
+        # The installed build can still be restarted without GitHub.
+        $restartFailure = Start-HarvesterIfStopped
+        If ($restartFailure) {
+            $message += " $restartFailure"
+        }
+        Report-DeployFailure $message
         exit 1
     }
-}
-
-try {
-    Start-Transcript -Path "$($harvestRootDir)\lastDeploy.log" -Force | Out-Null
-} catch {
-    Write-Warning "Could not start a transcript: $($_.Exception.Message)"
-}
-
-Write-Host "Deploying harvester.zip from $($releaseTag) (asset $($assetId), updated $($assetUpdatedAt))."
-Send-DeployEvent "Deploy Started"
-
-$exitCode = 0
-$previousBuildBackedUp = $false
-try {
-    # Check before downloading or stopping anything, so that a machine missing a variable keeps its running Harvester.
-    Assert-EnvVarsSet
-
-    # Download and unzip the asset checked above
-    $unzipDestination = "$($downloadDir)\Unzipped"
-    & "$PSScriptRoot\downloadAndExtractZip.ps1" -url $assetDownloadUrl -filename harvester.zip -outputDestination $unzipDestination -downloadDir $downloadDir -skipDownload:$skipDownload `
-        -headers @{ Accept = "application/octet-stream"; "User-Agent" = "bloom-harvester-deploy" }
-
-    # Copy from the unzip destination
-    # Precondition: This copy operation expects the destination folder not to exist. (So that it can rename Release -> ReleaseNext, instead of making ReleaseNext\Release
-    If (Test-Path $outputDir) {
-        # Clean the output directory
-        Remove-FileSystemItem "$($outputDir)" -Recurse
+    $asset = $release.assets | Where-Object { $_.name -eq "harvester.zip" -and $_.state -eq "uploaded" } | Select-Object -First 1
+    If (-not $asset) {
+        # CI replaces the asset by deleting the old one and uploading the new one, so it is briefly missing. Try again next run.
+        Write-Host "Release $($releaseTag) has no harvester.zip right now; nothing to deploy."
+        exit 0
     }
+    $assetId = [string]$asset.id
+    $assetUpdatedAt = Format-UtcTime $asset.updated_at
+    # Download exactly the asset checked above, by its id. The release's download-by-name URL could
+    # already serve a newer one, which would then be deployed under this asset's stamp.
+    $assetDownloadUrl = [string]$asset.url
 
-    Copy-Item "$($unzipDestination)\Release\" -Destination "$($outputDir)\" -Recurse
-    Write-Host "Setup of Next version done."
-    Write-Host
-
-    # Close current Harvester and RestartOnCrash
-    #
-    # First check if the Harvester's Bloom subprocess is running to attempt to be polite and not kill it if Harvester is actively working on something.
-    # (This would get a book stuck in the InProgress state, which is moderately annoying, but if a book is stuck in InProgress for too long,
-    # the Harvester will eventually decide it's stuck and re-process it.)
-    # If we exceed the max number of tries though, we'll just forcibly close Bloom so we can continue updating.
-    $maxTries = 5;
-    for ($tryNumber = 0; $tryNumber -lt $maxTries; $tryNumber++) {
-        # This is just an approximation... if Bloom is running, then that definitely shows Harvester is working on a book.
-        # But if Bloom isn't running, we're not 100% sure. Harvester might still be working on a book, e.g. doing downloading or uploading
-        # We'll just have to take our best guess though.
-        if (-not (Get-OwnProcess "Bloom" $bloomExePath)) {
-            # Bloom is not running. Let's go ahead and continue
-            break
-        } else {
-            # Hmm. Bloom is running. harvester seems to be working on something.
-            # Maybe let's wait for a bit and see if it goes away.
-            Write-Host "Did not update Harvester yet because Bloom subprocess is running. Will retry again 60 seconds.";
-            sleep 60;  # seconds
+    $stamp = Get-DeployedStamp
+    If (-not $force -and $stamp -and [string]$stamp.assetId -eq $assetId -and (Format-UtcTime $stamp.assetUpdatedAt) -eq $assetUpdatedAt) {
+        Write-Host "Already deployed harvester.zip from $($releaseTag) (updated $($assetUpdatedAt)). Use -force to deploy anyway."
+        # Nothing new to deploy, but restart a Harvester that has stopped.
+        $restartFailure = Start-HarvesterIfStopped
+        If ($restartFailure) {
+            Report-DeployFailure $restartFailure
+            exit 1
         }
+        exit 0
     }
 
-    Stop-Harvester
-
-    Write-Host
-    Write-Host "Swapping to next version"
-    Remove-FileSystemItem "$($backupOfPreviousDir)" -Recurse
-    Write-Host "Moving current to backup location $($backupOfPreviousDir)";
-    Copy-Item "$($currentVersionDir)" -Destination "$($backupOfPreviousDir)" -Recurse
-    $previousBuildBackedUp = $true
-    Remove-FileSystemItem "$($currentVersionDir)" -Recurse
-
-    Write-Host "Copying new build to current location $($currentVersionDir)";
-    New-Item -ItemType Directory -Force -Path $currentVersionDir | Out-Null
-    Copy-Item "$($outputDir)\*" -Destination $currentVersionDir -Recurse -Force
-
-    Start-Harvester
-
-    If ($skipDownload) {
-        # The reused download may be an older asset than the one checked above.
-        Write-Warning "Not writing $($stampFilePath) because -skipDownload was used; the next run deploys the checked asset again."
-    } Else {
-        @{ assetId = $assetId; assetUpdatedAt = $assetUpdatedAt; releaseTag = $releaseTag; deployedAt = (Get-Date).ToUniversalTime().ToString("o") } | ConvertTo-Json | Set-Content -Path $stampFilePath -Encoding UTF8
+    try {
+        Start-Transcript -Path "$($harvestRootDir)\lastDeploy.log" -Force | Out-Null
+    } catch {
+        Write-Warning "Could not start a transcript: $($_.Exception.Message)"
     }
 
-    Send-DeployEvent "Deploy Succeeded"
-    Write-Host "Done"
-} catch {
-    $message = Format-Failure $_
-    # Put the previous build back, so that the Harvester keeps running and a retry backs up that build again, not the failed one.
-    If ($previousBuildBackedUp) {
-        try {
-            Write-Host "Deploy failed ($($message)). Restoring the previous build from $($backupOfPreviousDir)"
-            Stop-Harvester
-            If (Test-Path $currentVersionDir) {
-                Remove-FileSystemItem "$($currentVersionDir)" -Recurse
+    Write-Host "Deploying harvester.zip from $($releaseTag) (asset $($assetId), updated $($assetUpdatedAt))."
+    Send-DeployEvent "Deploy Started"
+
+    $exitCode = 0
+    $previousBuildBackedUp = $false
+    try {
+        # Check before downloading or stopping anything, so that a machine missing a variable keeps its running Harvester.
+        Assert-EnvVarsSet
+
+        # Download and unzip the asset checked above
+        $unzipDestination = "$($downloadDir)\Unzipped"
+        & "$PSScriptRoot\downloadAndExtractZip.ps1" -url $assetDownloadUrl -filename harvester.zip -outputDestination $unzipDestination -downloadDir $downloadDir -skipDownload:$skipDownload `
+            -headers @{ Accept = "application/octet-stream"; "User-Agent" = "bloom-harvester-deploy" }
+
+        # Copy from the unzip destination
+        # Precondition: This copy operation expects the destination folder not to exist. (So that it can rename Release -> ReleaseNext, instead of making ReleaseNext\Release
+        If (Test-Path $outputDir) {
+            # Clean the output directory
+            Remove-FileSystemItem "$($outputDir)" -Recurse
+        }
+
+        Copy-Item "$($unzipDestination)\Release\" -Destination "$($outputDir)\" -Recurse
+        Write-Host "Setup of Next version done."
+        Write-Host
+
+        # Close current Harvester and RestartOnCrash
+        #
+        # First check if the Harvester's Bloom subprocess is running to attempt to be polite and not kill it if Harvester is actively working on something.
+        # (This would get a book stuck in the InProgress state, which is moderately annoying, but if a book is stuck in InProgress for too long,
+        # the Harvester will eventually decide it's stuck and re-process it.)
+        # If we exceed the max number of tries though, we'll just forcibly close Bloom so we can continue updating.
+        $maxTries = 5;
+        for ($tryNumber = 0; $tryNumber -lt $maxTries; $tryNumber++) {
+            # This is just an approximation... if Bloom is running, then that definitely shows Harvester is working on a book.
+            # But if Bloom isn't running, we're not 100% sure. Harvester might still be working on a book, e.g. doing downloading or uploading
+            # We'll just have to take our best guess though.
+            if (-not (Get-OwnProcess "Bloom" $bloomExePath)) {
+                # Bloom is not running. Let's go ahead and continue
+                break
+            } else {
+                # Hmm. Bloom is running. harvester seems to be working on something.
+                # Maybe let's wait for a bit and see if it goes away.
+                Write-Host "Did not update Harvester yet because Bloom subprocess is running. Will retry again 60 seconds.";
+                sleep 60;  # seconds
             }
-            Copy-Item "$($backupOfPreviousDir)" -Destination "$($currentVersionDir)" -Recurse
-            Start-Harvester
-            $message += " The previous build was restored and is running again."
-        } catch {
-            $message += " Restoring the previous build also failed: $(Format-Failure $_)"
         }
-    }
-    Report-DeployFailure $message
-    $exitCode = 1
-}
 
-try { Stop-Transcript | Out-Null } catch { }
-exit $exitCode
+        Stop-Harvester
+
+        Write-Host
+        Write-Host "Swapping to next version"
+        Remove-FileSystemItem "$($backupOfPreviousDir)" -Recurse
+        Write-Host "Moving current to backup location $($backupOfPreviousDir)";
+        Copy-Item "$($currentVersionDir)" -Destination "$($backupOfPreviousDir)" -Recurse
+        $previousBuildBackedUp = $true
+        Remove-FileSystemItem "$($currentVersionDir)" -Recurse
+
+        Write-Host "Copying new build to current location $($currentVersionDir)";
+        New-Item -ItemType Directory -Force -Path $currentVersionDir | Out-Null
+        Copy-Item "$($outputDir)\*" -Destination $currentVersionDir -Recurse -Force
+
+        Start-Harvester
+
+        If ($skipDownload) {
+            # The reused download may be an older asset than the one checked above.
+            Write-Warning "Not writing $($stampFilePath) because -skipDownload was used; the next run deploys the checked asset again."
+        } Else {
+            @{ assetId = $assetId; assetUpdatedAt = $assetUpdatedAt; releaseTag = $releaseTag; deployedAt = (Get-Date).ToUniversalTime().ToString("o") } | ConvertTo-Json | Set-Content -Path $stampFilePath -Encoding UTF8
+        }
+
+        Send-DeployEvent "Deploy Succeeded"
+        Write-Host "Done"
+    } catch {
+        $message = Format-Failure $_
+        # Put the previous build back, so that the Harvester keeps running and a retry backs up that build again, not the failed one.
+        If ($previousBuildBackedUp) {
+            try {
+                Write-Host "Deploy failed ($($message)). Restoring the previous build from $($backupOfPreviousDir)"
+                Stop-Harvester
+                If (Test-Path $currentVersionDir) {
+                    Remove-FileSystemItem "$($currentVersionDir)" -Recurse
+                }
+                Copy-Item "$($backupOfPreviousDir)" -Destination "$($currentVersionDir)" -Recurse
+                Start-Harvester
+                $message += " The previous build was restored and is running again."
+            } catch {
+                $message += " Restoring the previous build also failed: $(Format-Failure $_)"
+            }
+        }
+        Report-DeployFailure $message
+        $exitCode = 1
+    }
+
+    try { Stop-Transcript | Out-Null } catch { }
+    exit $exitCode
+} finally {
+    $deployMutex.ReleaseMutex()
+    $deployMutex.Dispose()
+}
