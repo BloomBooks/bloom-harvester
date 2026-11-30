@@ -46,11 +46,23 @@ If you want to make sure your build is really clean, running Clean Build in Visu
 
 There are some scripts provided to help setup or update a Harvester instance on an environment designed for running the Harvester continually. You can use the provided _build/updateDeployment.ps1_ script for both. It will download the latest builds, setup the new folder, shutdown any existing Harvester-related processes, swap the folders, and then startup Harvester-related processes again.
 
--   Copy the _build/updateDeployment.ps1_ and _build/downloadAndExtractZip.ps1_ scripts to the deployment machine.
+-   Copy the _build/updateDeployment.ps1_, _build/downloadAndExtractZip.ps1_, _build/removeFileSystemItemSynchronous.ps1_ and (for automatic deployment) _build/registerAutoDeployTask.ps1_ scripts to the deployment machine.
 -   Optional: Modify the paths at the top of the _updateDeployment.ps1_ script to point to the location where the Harvester should be saved.
 -   Optional: You may want to download RestartOnCrash and have that set up to monitor and quickly restart the application if it goes down. See _src/Monitoring/MonitoringReadme.txt_ for instructions if you wish to do so.
 -   For ad-hoc setup or update to the latest binaries, you can just run the _updateDeployment.ps1_ script using Powershell.
--   If you want to run this at regular intervals, you can use the Windows Task Scheduler to setup a scheduled task to run this at the desired time intervals (e.g. once a day, once an hour, etc.). The command you should ask Task Scheduler to run is "Powershell -ExecutionPolicy Bypass -File [pathToUpdateDeploymentScript]".
+-   The script first asks the GitHub API which _harvester.zip_ the rolling release (_master-latest_ for dev, _release-latest_ for prod) holds, and compares it with the stamp file _deployedRelease.json_ in the harvester root folder (e.g. _C:\HarvesterDev_). If that build is already deployed it only starts the Harvester if it is not running (after a reboot or a crash), and otherwise does nothing. Pass `-force` to deploy anyway. The stamp is written only once the new Harvester has started, and not at all with `-skipDownload`. If the new build fails after the folders were swapped, the script puts the previous build back and starts it again. Only one run per environment goes at a time. The output of the last deploy is in _lastDeploy.log_ in the same folder, and the download goes to its _Download_ subfolder.
+
+### Automatic deployment
+
+To have a harvester deploy each new green build by itself, sign in to the harvester machine as the user that harvester runs as and run
+
+`powershell -ExecutionPolicy Bypass -File build\registerAutoDeployTask.ps1 -environment dev` (or `prod`; add `-intervalMinutes N` to change the default of 10 minutes)
+
+This registers a scheduled task, "Bloom Harvester auto-deploy (dev)", that runs _updateDeployment.ps1_ every 10 minutes as that user, only while that user is signed in: the Harvester runs Bloom, whose WebView2 needs that user's desktop session, and the environment variables are set per user. Running it again replaces the task. While the task is registered, a Harvester stopped by hand is started again within one interval; disable the task first (`Disable-ScheduledTask -TaskName "Bloom Harvester auto-deploy (dev)"`) to keep it stopped. Remove it with `Unregister-ScheduledTask -TaskName "Bloom Harvester auto-deploy (dev)"`.
+
+### Deploy events
+
+Whenever _updateDeployment.ps1_ actually deploys, it sends Application Insights custom events to the resource whose key is in `BloomHarvesterAzureAppInsightsKeyDev` / `...Prod`: **Deploy Started**, then **Deploy Succeeded** or **Deploy Failed**. Each has the properties `environment`, `releaseTag`, `assetUpdatedAt`, `assetId` and `machineName`; Deploy Failed also has `error`. Deploy Failed is also sent when the GitHub release cannot be read, and when a stopped Harvester cannot be started again. Hitting GitHub's unauthenticated API rate limit (60 requests an hour, shared by everything behind the machine's public IP address) is not a failure: the run just tries again next time. A failed deploy exits with code 1 and leaves the stamp alone, so the next run tries again. The Azure alert rules that post to Slack match `customEvents | where name == "Deploy Failed"`, so don't rename the events. Other runs that find nothing new send nothing.
 
 ## Azure
 
