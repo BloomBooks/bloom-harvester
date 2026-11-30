@@ -20,9 +20,8 @@ $PSDefaultParameterValues['*:ErrorAction']='Stop'
 
 # The build to deploy comes from this repo's Build and Test GitHub Actions workflow,
 # which publishes each green build of a branch to a rolling GitHub Release:
-# master -> master-latest (dev), release -> release-latest (prod). The asset is only
-# replaced by successful builds, so these URLs always serve the latest good build
-# (the same semantics as the TeamCity latest.lastSuccessful URLs used previously).
+# master -> master-latest (dev), release -> release-latest (prod). Only successful
+# builds replace its harvester.zip asset.
 $harvestRootDir = "C:\HarvesterDev";
 $releaseTag = "master-latest";
 $envVarSuffix = "Dev"
@@ -127,14 +126,78 @@ function Get-DeployedStamp {
     }
 }
 
+
+$harvesterExePath = "$($currentVersionDir)\BloomHarvester.exe"
+$bloomExePath = "$($currentVersionDir)\Bloom.exe"
+
+function Assert-EnvVarsSet {
+    $missingEnvVars = @($envVarKeys | Where-Object { -Not (Test-Path "env:$($_)") })
+    If ($missingEnvVars.Count -gt 0) {
+        throw "These environment variables are missing: $($missingEnvVars -join ', '). Set them for this user, then sign out and back in (or restart the console window) so that new processes see them."
+    }
+}
+
+# Only the processes started from this environment's folders; the other environment's harvester may be running too.
+function Get-OwnProcess([string]$name, [string]$exePath) {
+    return Get-Process -Name $name -ErrorAction Ignore | Where-Object { $_.Path -eq $exePath }
+}
+
+function Test-HarvesterRunning {
+    return [bool](Get-OwnProcess "BloomHarvester" $harvesterExePath)
+}
+
+function Stop-Harvester {
+    Write-Host "Killing any existing Harvester-related processes."
+    Get-OwnProcess "RestartOnCrash" $restartOnCrashPath | Stop-Process -Verbose
+    Get-OwnProcess "BloomHarvester" $harvesterExePath | Stop-Process -Verbose
+    # This is needed to shutdown the Bloom subprocess in case the Harvester is in the middle of calling Bloom to process a book
+    Get-OwnProcess "Bloom" $bloomExePath | Stop-Process -Verbose
+}
+
+# Starts RestartOnCrash, or just the Harvester directly as a fallback, and throws if the Harvester dies at once.
+function Start-Harvester {
+    If ((Test-Path -Path $restartOnCrashPath -PathType Leaf)) {
+        Write-Host "Running RestartOnCrash from: $($restartOnCrashPath)"
+        Start-Process -FilePath $restartOnCrashPath
+    } Else {
+        Write-Host "RestartOnCrash not found at $($restartOnCrashPath)"
+        Write-Host "Starting Harvester"
+        $harvesterProcess = Start-Process -FilePath $harvesterExePath -ArgumentList  @("harvest", "--mode=default", "--environment=$($environment)", "--parseDBEnvironment=$($environment)", "--count=1", "--loop", "--loopWaitSeconds=60") -PassThru
+        # With --loop the Harvester never exits on its own, so exiting this soon means it failed to start.
+        If ($harvesterProcess.WaitForExit(15000)) {
+            throw "The Harvester exited right after starting, with exit code $($harvesterProcess.ExitCode)."
+        }
+    }
+}
+
+function Format-Failure($errorRecord) {
+    return "$($errorRecord.Exception.Message) (at $($errorRecord.InvocationInfo.ScriptName):$($errorRecord.InvocationInfo.ScriptLineNumber))"
+}
+
+function Report-DeployFailure([string]$message) {
+    Write-Host "Deploy failed: $message"
+    Send-DeployEvent "Deploy Failed" $message
+}
+
+# The scheduled task never overlaps itself, but a manual run could overlap it.
+$deployMutex = New-Object System.Threading.Mutex($false, "Global\BloomHarvesterDeploy-$($environment)")
+try {
+    $ownsMutex = $deployMutex.WaitOne(0)
+} catch [System.Threading.AbandonedMutexException] {
+    # A previous run died while holding it; we own it now.
+    $ownsMutex = $true
+}
+If (-not $ownsMutex) {
+    Write-Host "Another deploy of $($environment) is running; nothing to do."
+    exit 0
+}
+
 # Check whether we already have the latest version. The repo is public, so no token is needed;
 # the unauthenticated limit of 60 requests an hour allows a check every few minutes.
 try {
     $release = Invoke-RestMethod -Uri "https://api.github.com/repos/BloomBooks/bloom-harvester/releases/tags/$($releaseTag)" -Headers @{ Accept = "application/vnd.github+json" } -TimeoutSec 60 -UseBasicParsing -Verbose:$false
 } catch {
-    $message = "Could not read GitHub release $($releaseTag): $($_.Exception.Message)"
-    Write-Host $message
-    Send-DeployEvent "Deploy Failed" $message
+    Report-DeployFailure "Could not read GitHub release $($releaseTag): $($_.Exception.Message)"
     exit 1
 }
 $asset = $release.assets | Where-Object { $_.name -eq "harvester.zip" -and $_.state -eq "uploaded" } | Select-Object -First 1
@@ -151,8 +214,20 @@ $assetDownloadUrl = [string]$asset.url
 
 $stamp = Get-DeployedStamp
 If (-not $force -and $stamp -and [string]$stamp.assetId -eq $assetId -and (Format-UtcTime $stamp.assetUpdatedAt) -eq $assetUpdatedAt) {
-    Write-Host "Already deployed harvester.zip from $($releaseTag) (updated $($assetUpdatedAt)); nothing to do. Use -force to deploy anyway."
-    exit 0
+    Write-Host "Already deployed harvester.zip from $($releaseTag) (updated $($assetUpdatedAt)). Use -force to deploy anyway."
+    # Nothing new to deploy, but restart a Harvester that has stopped (after a reboot or a crash).
+    If (Test-HarvesterRunning) {
+        exit 0
+    }
+    Write-Host "The Harvester is not running; starting it."
+    try {
+        Assert-EnvVarsSet
+        Start-Harvester
+        exit 0
+    } catch {
+        Report-DeployFailure "The Harvester was not running and could not be restarted: $(Format-Failure $_)"
+        exit 1
+    }
 }
 
 try {
@@ -165,12 +240,10 @@ Write-Host "Deploying harvester.zip from $($releaseTag) (asset $($assetId), upda
 Send-DeployEvent "Deploy Started"
 
 $exitCode = 0
+$previousBuildBackedUp = $false
 try {
     # Check before downloading or stopping anything, so that a machine missing a variable keeps its running Harvester.
-    $missingEnvVars = @($envVarKeys | Where-Object { -Not (Test-Path "env:$($_)") })
-    If ($missingEnvVars.Count -gt 0) {
-        throw "Did not deploy because these environment variables are missing: $($missingEnvVars -join ', '). Set them for this user, then sign out and back in (or restart the console window) so that new processes see them."
-    }
+    Assert-EnvVarsSet
 
     # Download and unzip the asset checked above
     $unzipDestination = "$($downloadDir)\Unzipped"
@@ -194,15 +267,13 @@ try {
     # (This would get a book stuck in the InProgress state, which is moderately annoying, but if a book is stuck in InProgress for too long,
     # the Harvester will eventually decide it's stuck and re-process it.)
     # If we exceed the max number of tries though, we'll just forcibly close Bloom so we can continue updating.
-    $bloomExePath = "$($currentVersionDir)\Bloom.exe"
     $maxTries = 5;
     for ($tryNumber = 0; $tryNumber -lt $maxTries; $tryNumber++) {
         # This is just an approximation... if Bloom is running, then that definitely shows Harvester is working on a book.
         # But if Bloom isn't running, we're not 100% sure. Harvester might still be working on a book, e.g. doing downloading or uploading
         # We'll just have to take our best guess though.
-        if (0 -eq ((Get-Process -Name "Bloom" -ErrorAction Ignore | Where-Object { $_.Path -eq $bloomExePath }).count )) {
-            # Running Bloom process count is equal to 0.
-            # Let's go ahead and continue
+        if (-not (Get-OwnProcess "Bloom" $bloomExePath)) {
+            # Bloom is not running. Let's go ahead and continue
             break
         } else {
             # Hmm. Bloom is running. harvester seems to be working on something.
@@ -212,47 +283,49 @@ try {
         }
     }
 
-
-    Write-Host "Killing any existing Harvester-related processes."
-    $harvesterExePath = "$($currentVersionDir)\BloomHarvester.exe"
-    Get-Process -Name "RestartOnCrash" -ErrorAction Ignore | Where-Object { $_.Path -eq $restartOnCrashPath } | Stop-Process -Verbose
-    Get-Process -Name "BloomHarvester" -ErrorAction Ignore | Where-Object { $_.Path -eq $harvesterExePath } | Stop-Process -Verbose
-    # This is needed to shutdown the Bloom subprocess in case the Harvester is in the middle of calling Bloom to process a book
-    Get-Process -Name "Bloom" -ErrorAction Ignore | Where-Object { $_.Path -eq $bloomExePath } | Stop-Process -Verbose
+    Stop-Harvester
 
     Write-Host
     Write-Host "Swapping to next version"
     Remove-FileSystemItem "$($backupOfPreviousDir)" -Recurse
     Write-Host "Moving current to backup location $($backupOfPreviousDir)";
     Copy-Item "$($currentVersionDir)" -Destination "$($backupOfPreviousDir)" -Recurse
+    $previousBuildBackedUp = $true
     Remove-FileSystemItem "$($currentVersionDir)" -Recurse
 
     Write-Host "Copying new build to current location $($currentVersionDir)";
     New-Item -ItemType Directory -Force -Path $currentVersionDir | Out-Null
     Copy-Item "$($outputDir)\*" -Destination $currentVersionDir -Recurse -Force
 
-    # Startup RestartOnCrash, or just startup the Harvester directly as a fallback
-    If ((Test-Path -Path $restartOnCrashPath -PathType Leaf)) {
-        Write-Host "Running RestartOnCrash from: $($restartOnCrashPath)"
-        Start-Process -FilePath $restartOnCrashPath
-    } Else {
-        Write-Host "RestartOnCrash not found at $($restartOnCrashPath)"
-        Write-Host "Starting Harvester"
-        $harvesterProcess = Start-Process -FilePath $harvesterExePath -ArgumentList  @("harvest", "--mode=default", "--environment=$($environment)", "--parseDBEnvironment=$($environment)", "--count=1", "--loop", "--loopWaitSeconds=60") -PassThru
-        # With --loop the Harvester never exits on its own, so exiting this soon means it failed to start.
-        If ($harvesterProcess.WaitForExit(15000)) {
-            throw "The new Harvester exited right after starting, with exit code $($harvesterProcess.ExitCode)."
-        }
-    }
+    Start-Harvester
 
-    @{ assetId = $assetId; assetUpdatedAt = $assetUpdatedAt; releaseTag = $releaseTag; deployedAt = (Get-Date).ToUniversalTime().ToString("o") } | ConvertTo-Json | Set-Content -Path $stampFilePath -Encoding UTF8
+    If ($skipDownload) {
+        # The reused download may be an older asset than the one checked above.
+        Write-Warning "Not writing $($stampFilePath) because -skipDownload was used; the next run deploys the checked asset again."
+    } Else {
+        @{ assetId = $assetId; assetUpdatedAt = $assetUpdatedAt; releaseTag = $releaseTag; deployedAt = (Get-Date).ToUniversalTime().ToString("o") } | ConvertTo-Json | Set-Content -Path $stampFilePath -Encoding UTF8
+    }
 
     Send-DeployEvent "Deploy Succeeded"
     Write-Host "Done"
 } catch {
-    $message = "$($_.Exception.Message) (at $($_.InvocationInfo.ScriptName):$($_.InvocationInfo.ScriptLineNumber))"
-    Write-Host "Deploy failed: $message"
-    Send-DeployEvent "Deploy Failed" $message
+    $message = Format-Failure $_
+    # Put the previous build back, so that the Harvester keeps running and a retry backs up that build again, not the failed one.
+    If ($previousBuildBackedUp) {
+        try {
+            Write-Host "Deploy failed ($($message)). Restoring the previous build from $($backupOfPreviousDir)"
+            Stop-Harvester
+            If (Test-Path $currentVersionDir) {
+                Remove-FileSystemItem "$($currentVersionDir)" -Recurse
+            }
+            Copy-Item "$($backupOfPreviousDir)" -Destination "$($currentVersionDir)" -Recurse
+            Start-Harvester
+            $message += " The previous build was restored and is running again."
+        } catch {
+            $message += " Restoring the previous build also failed: $(Format-Failure $_)"
+        }
+    }
+    Report-DeployFailure $message
     $exitCode = 1
 }
 
