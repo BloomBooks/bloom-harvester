@@ -182,18 +182,24 @@ function Report-DeployFailure([string]$message) {
     Send-DeployEvent "Deploy Failed" $message
 }
 
-# Describes a GitHub API rate-limit response (403 with no requests left, or 429), or returns nothing for any other error.
+# Describes a GitHub API rate-limit response (403 with no requests left or with Retry-After, or 429), or returns nothing for any other error.
 function Get-GitHubRateLimit($errorRecord) {
     $response = $errorRecord.Exception.Response
     If (-not $response) {
         return
     }
-    $status = [int]$response.StatusCode
-    $remaining = $response.Headers["X-RateLimit-Remaining"]
-    $reset = $response.Headers["X-RateLimit-Reset"]
-    If ($status -eq 429 -or ($status -eq 403 -and ($remaining -eq "0" -or $response.Headers["Retry-After"]))) {
-        $resetsAt = If ($reset) { [DateTimeOffset]::FromUnixTimeSeconds([long]$reset).UtcDateTime.ToString("HH:mm") + " UTC" } Else { "unknown" }
-        return "GitHub API rate limit reached, $($remaining) requests left, resets at $($resetsAt)"
+    # Header lookup by name works on Windows PowerShell 5.1's HttpWebResponse; on PowerShell 7 it throws,
+    # and the error is then reported like any other.
+    try {
+        $status = [int]$response.StatusCode
+        $remaining = $response.Headers["X-RateLimit-Remaining"]
+        $reset = $response.Headers["X-RateLimit-Reset"]
+        If ($status -eq 429 -or ($status -eq 403 -and ($remaining -eq "0" -or $response.Headers["Retry-After"]))) {
+            $resetsAt = If ($reset) { [DateTimeOffset]::FromUnixTimeSeconds([long]$reset).UtcDateTime.ToString("HH:mm") + " UTC" } Else { "unknown" }
+            return "GitHub API rate limit reached; resets at $($resetsAt)"
+        }
+    } catch {
+        return
     }
 }
 
@@ -235,14 +241,10 @@ try {
         $rateLimit = Get-GitHubRateLimit $_
         # The installed build can still be restarted without GitHub.
         $restartFailure = Start-HarvesterIfStopped
-        If ($rateLimit) {
+        If ($rateLimit -and -not $restartFailure) {
             # The unauthenticated limit is shared by everything behind this machine's public IP address, so
             # hitting it is routine and temporary: try again next run, and alert only if a restart failed.
             Write-Host "$message ($rateLimit). Trying again next run."
-            If ($restartFailure) {
-                Report-DeployFailure $restartFailure
-                exit 1
-            }
             exit 0
         }
         If ($restartFailure) {
