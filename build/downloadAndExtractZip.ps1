@@ -2,7 +2,9 @@
     [Parameter(Mandatory=$true)][string]$url,
     [Parameter(Mandatory=$true)][string]$outputDestination,
     [Parameter(Mandatory=$true)][string]$filename,
-    [Switch]$skipDownload
+    [Switch]$skipDownload,
+    [string]$downloadDir = "$PSScriptRoot\Download",
+    [hashtable]$headers = @{}
 )
 
 Add-Type -assemblyname 'System.IO.Compression.FileSystem' #Used for ZipFile.ExtractToDirectoy
@@ -20,8 +22,6 @@ if (Test-Path $outputDestination) {
 }
 
 
-$downloadDir = "$PSScriptRoot\Download"
-
 #Download the latest build (if necessary)
 $downloadedZipFilePath = "$($downloadDir)\$($filename)"
 If (-NOT $skipDownload -OR -Not (Test-Path -Path $downloadedZipFilePath -PathType Leaf)) {
@@ -32,6 +32,9 @@ If (-NOT $skipDownload -OR -Not (Test-Path -Path $downloadedZipFilePath -PathTyp
     New-Item -ItemType Directory -Force -Path $downloadDir | Out-Null
 
     $webClient = New-Object System.Net.WebClient
+    foreach ($name in $headers.Keys) {
+        $webClient.Headers.Add($name, $headers[$name])
+    }
     $webClient.DownloadFile($url, $downloadedZipFilePath)
 } else {
     Write-Host "Re-using previous download: $($downloadedZipFilePath)";
