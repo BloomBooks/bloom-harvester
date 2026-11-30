@@ -182,6 +182,21 @@ function Report-DeployFailure([string]$message) {
     Send-DeployEvent "Deploy Failed" $message
 }
 
+# Describes a GitHub API rate-limit response (403 with no requests left, or 429), or returns nothing for any other error.
+function Get-GitHubRateLimit($errorRecord) {
+    $response = $errorRecord.Exception.Response
+    If (-not $response) {
+        return
+    }
+    $status = [int]$response.StatusCode
+    $remaining = $response.Headers["X-RateLimit-Remaining"]
+    $reset = $response.Headers["X-RateLimit-Reset"]
+    If ($status -eq 429 -or ($status -eq 403 -and ($remaining -eq "0" -or $response.Headers["Retry-After"]))) {
+        $resetsAt = If ($reset) { [DateTimeOffset]::FromUnixTimeSeconds([long]$reset).UtcDateTime.ToString("HH:mm") + " UTC" } Else { "unknown" }
+        return "GitHub API rate limit reached, $($remaining) requests left, resets at $($resetsAt)"
+    }
+}
+
 # Restarts a Harvester that has stopped (after a reboot or a crash). Returns why it could not, or nothing.
 function Start-HarvesterIfStopped {
     If (Test-HarvesterRunning) {
@@ -214,11 +229,22 @@ try {
     # Check whether we already have the latest version. The repo is public, so no token is needed;
     # the unauthenticated limit of 60 requests an hour allows a check every few minutes.
     try {
-        $release = Invoke-RestMethod -Uri "https://api.github.com/repos/BloomBooks/bloom-harvester/releases/tags/$($releaseTag)" -Headers @{ Accept = "application/vnd.github+json" } -TimeoutSec 60 -UseBasicParsing -Verbose:$false
+        $release = Invoke-RestMethod -Uri "https://api.github.com/repos/BloomBooks/bloom-harvester/releases/tags/$($releaseTag)" -Headers @{ Accept = "application/vnd.github+json"; "User-Agent" = "bloom-harvester-deploy" } -TimeoutSec 60 -UseBasicParsing -Verbose:$false
     } catch {
         $message = "Could not read GitHub release $($releaseTag): $($_.Exception.Message)"
+        $rateLimit = Get-GitHubRateLimit $_
         # The installed build can still be restarted without GitHub.
         $restartFailure = Start-HarvesterIfStopped
+        If ($rateLimit) {
+            # The unauthenticated limit is shared by everything behind this machine's public IP address, so
+            # hitting it is routine and temporary: try again next run, and alert only if a restart failed.
+            Write-Host "$message ($rateLimit). Trying again next run."
+            If ($restartFailure) {
+                Report-DeployFailure $restartFailure
+                exit 1
+            }
+            exit 0
+        }
         If ($restartFailure) {
             $message += " $restartFailure"
         }
