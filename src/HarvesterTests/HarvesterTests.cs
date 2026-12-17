@@ -16,6 +16,7 @@ using NUnit.Framework;
 using Newtonsoft.Json.Linq;
 using System.Web;
 using System.Text;
+using Amazon.S3;
 
 namespace BloomHarvesterTests
 {
@@ -871,8 +872,15 @@ namespace BloomHarvesterTests
 			}
 		}
 
-		[Test]
-		public void ProcessOneBook_DeletedBook_S3DownloadFailureHandled()
+		private static IEnumerable<Exception> DownloadExceptionsOfADeletedBook()
+		{
+			yield return new DirectoryNotFoundException("The book we tried to download is no longer in the BloomLibrary");
+			// A re-upload deletes the previous upload's files while we download them. (BL-17412)
+			yield return new AmazonS3Exception("The specified key does not exist.") { ErrorCode = "NoSuchKey" };
+		}
+
+		[TestCaseSource(nameof(DownloadExceptionsOfADeletedBook))]
+		public void ProcessOneBook_DeletedBook_S3DownloadFailureHandled(Exception downloadException)
 		{
 			// Mock Setup
 			var options = new HarvesterOptions()
@@ -883,9 +891,10 @@ namespace BloomHarvesterTests
 			};
 			var downloadClient = Substitute.For<IBookDownload>();
 			downloadClient.Configure().HandleDownloadWithoutProgress(default, default).ReturnsForAnyArgs(args =>
-				throw new DirectoryNotFoundException("The book we tried to download is no longer in the BloomLibrary"));
+				throw downloadException);
+			var parseClient = Substitute.For<IParseClient>();
 			var logger = new StringListLogger();
-			using (var harvester = GetSubstituteHarvester(options, downloadClient: downloadClient,  logger: logger))
+			using (var harvester = GetSubstituteHarvester(options, parseClient: parseClient, downloadClient: downloadClient,  logger: logger))
 			{
 				string baseUrl = "https://s3.amazonaws.com/FakeBucket/fakeUploader%40gmail.com%2fFakeGuid%2fFakeTitle%2f";
 				var bookModel = new BookModel(baseUrl: baseUrl, title: "FakeTitle") {ObjectId = "123456789"};
@@ -900,6 +909,11 @@ namespace BloomHarvesterTests
 				// Validate that the error was not logged to the model.
 				var logEntries = book.Model.GetValidLogEntries();
 				Assert.That(logEntries.Count, Is.EqualTo(0), "The error should not be logged to the model.");
+
+				// The only write to the database is the one that marked the harvest as started, so whatever state
+				// a new upload has set since then stays.
+				parseClient.ReceivedWithAnyArgs(1).UpdateObject(default, default, default);
+				parseClient.Received(1).UpdateObject(Arg.Any<string>(), Arg.Any<string>(), Arg.Is<string>(json => json.Contains("InProgress")));
 
 				// Validate that the code did not in fact attempt to report an error to the issue tracker.
 				_fakeIssueReporter.DidNotReceiveWithAnyArgs().ReportException(default, default, default, default);

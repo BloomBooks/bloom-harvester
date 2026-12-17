@@ -6,6 +6,7 @@ using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Web;
+using Amazon.S3;
 using Bloom.WebLibraryIntegration;
 using BloomHarvester.IO;
 using BloomHarvester.LogEntries;
@@ -780,7 +781,19 @@ namespace BloomHarvester
 				string downloadRootDir = GetBookCacheFolder(parseDBEnvironment);
 				// HandleDownloadWithoutProgress has a nested subcall to BloomS3Client.cs::AvoidThisFile() which looks at HarvesterMode
 				Bloom.Program.RunningHarvesterMode = true;
-				var downloadedDir = downloadClient.HandleDownloadWithoutProgress(urlWithoutTitle, downloadRootDir);
+				string downloadedDir;
+				try
+				{
+					downloadedDir = downloadClient.HandleDownloadWithoutProgress(urlWithoutTitle, downloadRootDir);
+				}
+				catch (AmazonS3Exception e) when (e.ErrorCode == "NoSuchKey")
+				{
+					// A re-upload deletes the previous upload's files, so a file that goes missing while we
+					// download it means the book was replaced or deleted. Callers treat this exception as a
+					// book deleted mid-harvest: no issue is filed, and no state is written over the new upload's.
+					throw new DirectoryNotFoundException(
+						$"The book we tried to download is no longer in the BloomLibrary: {e.Message}", e);
+				}
 				// The download process appears to inherently use the book's title, so we need
 				// to rename the folder to what we want for caching purposes.
 				if (downloadedDir != downloadBookDir)
