@@ -57,8 +57,11 @@ ForEach ($folder in $folders) {
         Copy-Item "$($folder)\BloomAlpha.exe.config" -Destination "$($folder)\Bloom.exe.config" -Force
     }
 
-    New-Item -ItemType Directory -Force -Path "$($folder)\gm" | Out-Null
-    Copy-Item "$($dependenciesDir)\bin\Release\x64\gm\*" -Destination "$($folder)\gm\" -Recurse -Force
+    # A Bloom that converts images with Magick.NET in process has no gm folder; older ones do.
+    if (Test-Path -Path "$($dependenciesDir)\bin\Release\x64\gm") {
+        New-Item -ItemType Directory -Force -Path "$($folder)\gm" | Out-Null
+        Copy-Item "$($dependenciesDir)\bin\Release\x64\gm\*" -Destination "$($folder)\gm\" -Recurse -Force
+    }
 
     New-Item -ItemType Directory -Force -Path "$($folder)\runtimes" | Out-Null
     Copy-Item "$($dependenciesDir)\bin\Release\x64\runtimes\*" -Destination "$($folder)\runtimes\" -Recurse -Force
